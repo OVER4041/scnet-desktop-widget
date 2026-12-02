@@ -153,6 +153,9 @@ def calculation_labels(progress: dict) -> tuple[str, str, str, float]:
     details = []
     if progress.get("temperature_k") is not None:
         details.append(f"{progress['temperature_k']:g} K")
+    for axis in ("k", "q"):
+        if progress.get(f"epw_{axis}_mesh_size"):
+            details.append(f"{progress[f'epw_{axis}_mesh_size']:,} 个 {axis} 点")
     value, fraction = "", 0
     if progress.get("work_total"):
         current, total = progress["work_current"], progress["work_total"]

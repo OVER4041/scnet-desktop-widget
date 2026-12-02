@@ -160,6 +160,36 @@ class CalculationTests(unittest.TestCase):
             self.assertLessEqual(len(read_log_records(result.stdout)), 6)
             self.assertLess(len(result.stdout.encode()), 65536)
 
+    @unittest.skipUnless(os.name == 'posix', 'Generated SSH shell test runs on Linux')
+    def test_generated_shell_finds_nested_job_log_with_shared_workdir(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as outside:
+            root = Path(folder).resolve()
+            work = root/'calc'
+            runs = work/'runs'
+            current = runs/'zero-101-r2'
+            current.mkdir(parents=True)
+            (current/'epw_linewidth.out').write_text('current EPW log', encoding='utf8')
+            for name in ('half-102', 'zero-1101'):
+                sibling = runs/name
+                sibling.mkdir()
+                (sibling/'epw_linewidth.out').write_text('another job', encoding='utf8')
+            outside_run = Path(outside)
+            (outside_run/'epw_linewidth.out').write_text('outside the root', encoding='utf8')
+            (runs/'escape-101-r3').symlink_to(outside_run, target_is_directory=True)
+            (current/'escape.out').symlink_to(outside_run/'epw_linewidth.out')
+            metadata = (
+                f'{root}\nJobId=101 WorkDir={work} StartTime=2026-11-09T12:00:00\n'
+                f'__WIDGET_DIR__102|{work}\n'
+            )
+            window = discovery_window(metadata, '101')
+            self.assertIsNone(window)
+            body = log_read_script('101', 'calc', [], window=window)
+            command = 'set -eu\nexport LC_ALL=C\nroot='+shlex.quote(str(root))+'\ncd "$root"\n'+body
+            result = subprocess.run(['bash'], input=command, text=True, capture_output=True, timeout=10, check=True)
+            records = read_log_records(result.stdout)
+            self.assertEqual([(path, content) for path, _, content in records],
+                             [('calc/runs/zero-101-r2/epw_linewidth.out', 'current EPW log')])
+
 
 if __name__ == '__main__':
     unittest.main()

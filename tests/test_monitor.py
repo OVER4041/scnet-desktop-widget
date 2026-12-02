@@ -65,6 +65,17 @@ class MonitorTests(unittest.TestCase):
         self.assertAlmostEqual(iterative["max_error"], 5.74073e-7)
         self.assertNotIn("q_current", iterative)
 
+    def test_epw_without_progress_counter_reports_stage_and_mesh_only(self):
+        startup = "Program EPW v.5.8.1\nFinished reading Wann rep data from file\n"
+        mesh = startup+"Size of q point mesh for interpolation: 1\nSize of k point mesh for interpolation: 32768\n"
+        self.assertEqual(parse_progress(mesh)["phase"], "mesh_setup")
+        result = parse_progress(mesh+"We only need to compute        1 q-points\n")
+        self.assertEqual((result["phase"], result["epw_q_mesh_size"], result["epw_k_mesh_size"]),
+                         ("fine_grid", 1, 32768))
+        self.assertNotIn("q_total", result)
+        self.assertNotIn("work_total", result)
+        self.assertTrue(parse_progress(mesh+"JOB DONE.\n")["native_footer"])
+
     def test_ledger_totals_include_failed_time_and_use_live_job_once(self):
         snapshot = Snapshot([Job("102", "current", "RUNNING", 200, in_queue=True)], "2026-10-18T12:30:00+0800")
         with tempfile.TemporaryDirectory() as folder:

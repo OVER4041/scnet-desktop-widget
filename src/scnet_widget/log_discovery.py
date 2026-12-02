@@ -139,6 +139,21 @@ widget_read_log() {
     for path in candidates:
         body += f"printf '%s\\0' {quote(path)}\n"
     if directory and directory != ".":
+        # Drivers can give each allocation its own directory under runs/.
+        # The directory name ties fixed filenames to one job even in a shared WorkDir.
+        body += f'''widget_runs=$(realpath -e -- {quote(directory+"/runs")} 2>/dev/null) || widget_runs=''
+case "$widget_runs" in "$root"/*)
+  if test -d "$widget_runs"; then
+    find "$widget_runs" -mindepth 1 -maxdepth 1 -type d -name '*{identifier}*' -print0 2>/dev/null |
+    while IFS= read -r -d '' widget_run; do
+      widget_name=${{widget_run##*/}}
+      if [[ "$widget_name" =~ (^|[-_]){identifier}(-r[0-9]+)?$ ]]; then
+        find "$widget_run" -maxdepth 1 -type f \\( -name '*.out' -o -name '*.log' -o -name '*.err' -o -name 'monitor-progress.json' \\) -print0 2>/dev/null
+      fi
+    done
+  fi;;
+esac
+'''
         for folder in (directory, directory+"/logs"):
             body += f'''widget_dir=$(realpath -e -- {quote(folder)} 2>/dev/null) || widget_dir=''
 case "$widget_dir" in "$root"/*)

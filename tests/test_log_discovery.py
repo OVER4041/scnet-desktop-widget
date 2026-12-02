@@ -90,6 +90,15 @@ class LogDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(monitor.bridge.bodies), 1)
         self.assertNotIn("find ", monitor.bridge.bodies[0])
 
+    def test_auto_focus_moves_from_pending_to_running_but_manual_focus_stays(self):
+        queue = ("101|active|RUNNING|00:10|32|1|32G|node|2026-10-18T12:00:00|\n"
+                 "102|waiting|PENDING|00:00|32|1|32G|Priority|2026-10-18T12:00:00|")
+        for follow_active, expected in [(True, "101"), (False, "102")]:
+            with self.subTest(follow_active=follow_active):
+                monitor = self.make_monitor([response(queue=queue), metadata(), ""])
+                snapshot = asyncio.run(monitor.fetch(log_job_id="102", follow_active=follow_active))
+                self.assertEqual(snapshot.progress["job_id"], expected)
+
     def test_discovery_metadata_is_cached_but_directory_is_checked_again(self):
         monitor = self.make_monitor([metadata(), "", "calc/logs/epw_101.out\0"+"11\0Iteration number: 2\0"])
         first = asyncio.run(monitor.fetch_progress("101", None))

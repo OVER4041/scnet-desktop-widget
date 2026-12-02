@@ -132,6 +132,21 @@ def parse_progress(text: str, path: str = "") -> dict:
         result["native_error"] = True
     if "Total program execution" in text:
         result["native_footer"] = True
+    if re.search(r"^\s*Program EPW\b", text, re.M) and not (result.get("q_total") or result.get("iteration")):
+        phase, label = "initializing", "EPW · 初始化"
+        if "Finished reading Wann rep data" in text:
+            phase, label = "checkpoint_loaded", "EPW · 已读 Wannier 数据"
+        for axis in ("k", "q"):
+            meshes = re.findall(rf"Size of {axis} point mesh for interpolation:\s*(\d+)", text)
+            if meshes:
+                result[f"epw_{axis}_mesh_size"] = int(meshes[-1])
+                phase, label = "mesh_setup", "EPW · 准备细网格"
+        if "We only need to compute" in text:
+            phase, label = "fine_grid", "EPW · 细网格计算"
+        if re.search(r"^\s*JOB DONE\.", text, re.M) or result.get("native_footer"):
+            phase, label = "finished", "EPW · 程序正常结束"
+            result["native_footer"] = True
+        result.update(program="EPW", phase=phase, phase_label=label)
     return result
 
 
@@ -273,7 +288,7 @@ fi
             raise BridgeError("返回数据超过上限，无法确认完整作业数；保留上次记录")
         snapshot = parse_snapshot(result.stdout, self.previous)
         chosen = next((job for job in snapshot.jobs if job.job_id == log_job_id), None)
-        if chosen is None or (follow_active and not chosen.in_queue):
+        if chosen is None or (follow_active and chosen.state not in RUNNING):
             active = sorted((job for job in snapshot.jobs if job.in_queue),
                             key=lambda job: (job.state not in RUNNING, -int(job.job_id.split('_')[0])))
             chosen = next(iter(active), chosen)
