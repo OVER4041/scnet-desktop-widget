@@ -1,15 +1,19 @@
 """Read-only Slurm snapshots for the desktop widget; no remote agent required."""
+import asyncio
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import re
+from statistics import median
 import time
 
 from .backend import Bridge, job_id
 from .config import BridgeError, Settings
 from .backend import remote_path
-from .log_discovery import SCRIPT_MARKER, discovery_paths, discovery_window, log_read_script, read_log_records
+from .log_discovery import (SCRIPT_MARKER, discovery_paths, discovery_recent, discovery_window, job_started,
+                            log_read_script, read_log_records, scheduler_job_id)
 from .eta import estimate_progress
 from .calculation import parse_calculation, parse_sidecar, evidence_rank
 
@@ -87,6 +91,7 @@ class Snapshot:
     warnings: list[str] = field(default_factory=list)
     received_at: float = field(default_factory=time.time)
     received_monotonic: float = field(default_factory=time.monotonic)
+    job_progress: dict = field(default_factory=dict)  # job_id -> progress, all running jobs
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -97,7 +102,8 @@ class Snapshot:
     def from_dict(cls, data: dict) -> "Snapshot":
         return cls(jobs=[Job(**job) for job in data["jobs"]], remote_time=data["remote_time"],
                    accounting_available=data.get("accounting_available", False),
-                   progress=data.get("progress", {}), warnings=data.get("warnings", []),
+                   progress=data.get("progress", {}), job_progress=dict(data.get("job_progress") or {}),
+                   warnings=data.get("warnings", []),
                    received_at=data.get("received_at", 0))
 
     def counts(self) -> dict:
@@ -133,20 +139,69 @@ def parse_progress(text: str, path: str = "") -> dict:
     if "Total program execution" in text:
         result["native_footer"] = True
     if re.search(r"^\s*Program EPW\b", text, re.M) and not (result.get("q_total") or result.get("iteration")):
-        phase, label = "initializing", "EPW · 初始化"
-        if "Finished reading Wann rep data" in text:
-            phase, label = "checkpoint_loaded", "EPW · 已读 Wannier 数据"
+        result.update(epw_stage(text))
         for axis in ("k", "q"):
             meshes = re.findall(rf"Size of {axis} point mesh for interpolation:\s*(\d+)", text)
             if meshes:
                 result[f"epw_{axis}_mesh_size"] = int(meshes[-1])
-                phase, label = "mesh_setup", "EPW · 准备细网格"
-        if "We only need to compute" in text:
-            phase, label = "fine_grid", "EPW · 细网格计算"
-        if re.search(r"^\s*JOB DONE\.", text, re.M) or result.get("native_footer"):
-            phase, label = "finished", "EPW · 程序正常结束"
+        if result.get("phase") == "finished":
             result["native_footer"] = True
-        result.update(program="EPW", phase=phase, phase_label=label)
+    return result
+
+
+# EPW stages in program order; the marker found last in the visible log wins.
+EPW_STAGES = (
+    (r"Reading input from|Reading xml data", "initializing", "EPW · 初始化"),
+    (r"Wannierization on|Initializing Wannier90|AMN calculated|MMN calculated", "wannier_overlaps", "EPW · Wannier 投影与重叠矩阵"),
+    (r"Running Wannier90", "wannier90", "EPW · Wannier90 局域化"),
+    (r"Calculating kgmap", "kgmap", "EPW · 计算 k 点映射"),
+    (r"irreducible q point #|^\s*q\(\s*\d+\s*\)\s*=", "coarse_elph", "EPW · 粗网格电声矩阵"),
+    (r"Velocity matrix elements|Inside velocity step", "velocity", "EPW · 速度矩阵元"),
+    (r"Bloch2wane:", "bloch2wane", "EPW · 电子 Bloch→Wannier"),
+    (r"Bloch2wanp:", "bloch2wanp", "EPW · 声子 Bloch→Wannier"),
+    (r"Writing Hamiltonian, Dynamical matrix and EP vertex", "writing_wannier", "EPW · 写出 Wannier 表象"),
+    (r"Reading Hamiltonian, Dynamical matrix and EP vertex|Finished reading Wann rep data", "checkpoint_loaded", "EPW · 已读 Wannier 数据"),
+    (r"Size of [kq] point mesh for interpolation", "mesh_setup", "EPW · 准备细网格"),
+    (r"We only need to compute", "fine_grid", "EPW · 细网格计算"),
+    (r"Phonon \(Imaginary\) Self-Energy|^\s*ismear\s*=\s*\d+\s+iq\s*=", "phonon_selfenergy", "EPW · 声子自能（线宽）"),
+    (r"^\s*JOB DONE\.|Total program execution", "finished", "EPW · 程序正常结束"),
+)
+
+
+def epw_stage(text: str) -> dict:
+    position, phase, label = -1, "initializing", "EPW · 初始化"
+    for pattern, name, caption in EPW_STAGES:
+        for match in re.finditer(pattern, text, re.M):
+            if match.start() >= position:
+                position, phase, label = match.start(), name, caption
+    result = {"program": "EPW", "phase": phase, "phase_label": label}
+    if phase in {"bloch2wane", "bloch2wanp"}:
+        counts = re.findall(rf"{'Bloch2wane' if phase == 'bloch2wane' else 'Bloch2wanp'}:\s*(\d+)\s*/\s*(\d+)", text)
+        current, total = map(int, counts[-1])
+        if 0 <= current <= total and total > 0:
+            result.update(work_current=current, work_total=total,
+                          work_unit="个 k 点" if phase == "bloch2wane" else "个 q 点")
+    elif phase in {"fine_grid", "phonon_selfenergy"}:
+        # Phonon self-energy reports each finished fine q as "ismear = 1 iq = 58 ...".
+        done = re.findall(r"^\s*ismear\s*=\s*\d+\s+iq\s*=\s*(\d+)", text, re.M)
+        totals = re.findall(r"We only need to compute\s+(\d+)\s+q-points", text)
+        if done and totals:
+            current, total = int(done[-1]), int(totals[-1])
+            if 0 <= current <= total and total > 0:
+                result.update(work_current=current, work_total=total, work_unit="个细网格 q 点")
+    elif phase == "coarse_elph":
+        done = re.findall(r"^\s*q\(\s*(\d+)\s*\)\s*=", text, re.M)
+        irreducible = re.findall(r"irreducible q point #\s*(\d+)", text)
+        if irreducible:
+            result["irreducible_q"] = int(irreducible[-1])
+        grid = dict(re.findall(r"\bnq([123])\s*=\s*(\d+)", text.rpartition("__SCNET_INPUT__")[2], re.I)) \
+            if "__SCNET_INPUT__" in text else {}
+        total = math.prod(int(grid[axis]) for axis in "123") if len(grid) == 3 else 0
+        current = int(done[-1]) if done else 0
+        if total and 0 <= current <= total:
+            result.update(work_current=current, work_total=total, work_unit="个粗网格 q 点")
+        elif current:
+            result["coarse_q_done"] = current
     return result
 
 
@@ -207,6 +262,68 @@ def parse_snapshot(output: str, previous: Snapshot | None = None) -> Snapshot:
                     parse_progress("\n".join(sections[MARKERS[3]])), warnings)
 
 
+ARRAY_MARKER = "__SCNET_WIDGET_ARRAY__"
+MAX_PROGRESS_JOBS = 8  # Running jobs whose logs are read on every refresh.
+PROGRESS_CONCURRENCY = 3  # Parallel SSH sessions used for those reads.
+
+
+def job_order(job: "Job") -> tuple[int, int]:
+    parent, _, task = job.job_id.partition("_")
+    return (int(parent) if parent.isdigit() else 0, int(task) if task.isdigit() else -1)
+
+
+def array_script(parent: str) -> str:
+    """All tasks of one array, including the compressed pending record."""
+    return (f'sacct --allocations --user="$(id -un)" --jobs={parent} --starttime=1970-01-01 --endtime=now '
+            '--parsable2 --noheader --format=JobID%64,State%40,ElapsedRaw 2>/dev/null | head -n 5000 || true\n')
+
+
+def parse_array(text: str, identifier: str) -> dict:
+    """Count array tasks by state; pending ranges such as 101_[11-24%6] are expanded."""
+    parent, _, own = identifier.partition("_")
+    tasks = {}
+    for line in text.splitlines():
+        values = line.split("|")
+        if len(values) < 3 or not values[0].startswith(parent+"_"):
+            continue
+        rest, state, elapsed = values[0][len(parent)+1:], normalized_state(values[1]), values[2]
+        if rest.isdigit():
+            tasks[int(rest)] = (state, int(elapsed) if elapsed.isdigit() else None)
+            continue
+        if not rest.startswith("["):
+            continue  # Job steps such as 101_3.batch.
+        match = re.fullmatch(r"\[([\d,\-]+)(?:%\d+)?\]", rest)
+        if not match:
+            return {}  # An unreadable task range would make the total wrong.
+        for part in match[1].split(","):
+            low, _, high = part.partition("-")
+            if not low.isdigit() or (high and not high.isdigit()):
+                return {}
+            low, high = int(low), int(high or low)
+            if high < low or high-low > 100000:
+                return {}
+            for index in range(low, high+1):
+                tasks.setdefault(index, (state, None))
+    if not own.isdigit() or int(own) not in tasks:
+        return {}  # Inconsistent accounting; do not show a partial count.
+    states = [state for state, _ in tasks.values()]
+    done = states.count("COMPLETED")
+    running = [elapsed or 0 for state, elapsed in tasks.values() if state in RUNNING]
+    failed = sum(state in TERMINAL and state != "COMPLETED" for state in states)
+    pending = len(tasks)-done-len(running)-failed
+    result = {"array_job_id": parent, "array_total": len(tasks), "array_done": done,
+              "array_running": len(running), "array_pending": pending, "array_failed": failed}
+    durations = sorted(elapsed for state, elapsed in tasks.values()
+                       if state == "COMPLETED" and elapsed is not None and elapsed >= 60)
+    if durations and running:
+        # Remaining task-time divided by the tasks currently allowed to run together.
+        typical = median(durations)
+        remaining = pending*typical + sum(max(0, typical-elapsed) for elapsed in running)
+        result.update(array_task_typical_s=round(typical), array_eta_s=round(remaining/len(running)),
+                      array_basis=len(durations))
+    return result
+
+
 class SlurmMonitor:
     def __init__(self, settings: Settings, cluster: str, *, bridge=None):
         self.bridge = bridge or Bridge(settings)
@@ -218,7 +335,7 @@ class SlurmMonitor:
     async def fetch_progress(self, identifier: str, log_path: str | None) -> dict:
         identifier = job_id(identifier)
         if log_path:
-            directory, candidates = None, [remote_path(log_path)]
+            directory, candidates, scheduler, recent, started = None, [remote_path(log_path)], None, [], None
         else:
             cached = self.log_locations.get(identifier)
             if cached is None or time.monotonic()-cached[0] > 300:
@@ -226,9 +343,9 @@ class SlurmMonitor:
                     'printf "%s\\n" "$root"\n'
                     f'widget_info=$(scontrol show job -o {identifier} 2>/dev/null) || widget_info=""\n'
                     'if test -n "$widget_info"; then printf "%s\\n" "$widget_info"; else\n'
-                    f'sacct --allocations --user="$(id -un)" --jobs={identifier} --starttime=1970-01-01 --endtime=now --parsable2 --noheader --format=JobID%64,WorkDir%1024,Start,End 2>/dev/null | '
-                    'while IFS="|" read -r widget_id widget_work widget_start widget_end; do\n'
-                    f'  if test "$widget_id" = "{identifier}"; then printf "JobId=%s WorkDir=%s StartTime=%s EndTime=%s\\n" "$widget_id" "$widget_work" "$widget_start" "$widget_end"; fi\n'
+                    f'sacct --allocations --user="$(id -un)" --jobs={identifier} --starttime=1970-01-01 --endtime=now --parsable2 --noheader --format=JobID%64,JobIDRaw%64,WorkDir%1024,Start,End 2>/dev/null | '
+                    'while IFS="|" read -r widget_id widget_raw widget_work widget_start widget_end; do\n'
+                    f'  if test "$widget_id" = "{identifier}"; then printf "JobId=%s ArrayJobId=%s ArrayTaskId=%s WorkDir=%s StartTime=%s EndTime=%s\\n" "$widget_raw" "${{widget_id%%_*}}" "${{widget_id#*_}}" "$widget_work" "$widget_start" "$widget_end"; fi\n'
                     'done || true\nfi\n'
                     'squeue --noheader --array --user="$(id -un)" --format="__WIDGET_DIR__%i|%Z" 2>/dev/null || true\n'
                     f"printf '%s\\n' '{SCRIPT_MARKER}'\n"
@@ -237,18 +354,32 @@ class SlurmMonitor:
                     raise BridgeError("作业日志位置返回不完整")
                 directory, candidates = discovery_paths(metadata.stdout, identifier)
                 window = discovery_window(metadata.stdout, identifier)
+                scheduler = scheduler_job_id(metadata.stdout, identifier)
+                recent, started = discovery_recent(metadata.stdout, identifier), job_started(metadata.stdout)
                 if directory is not None or candidates:
-                    self.log_locations[identifier] = (time.monotonic(), directory, candidates, window)
+                    self.log_locations[identifier] = (time.monotonic(), directory, candidates, window, scheduler, recent, started)
             else:
-                _, directory, candidates, window = cached
+                _, directory, candidates, window, scheduler, recent, started = cached
         progress = {"job_id": identifier, "log_source": "configured" if log_path else "automatic"}
+        # Array tasks also report the whole array's completion; it shares the log round trip.
+        parent = identifier.split("_", 1)[0] if re.fullmatch(r"[1-9]\d*_\d+", identifier) else None
+        prefix = array_script(parent) + f"printf '%s\\n' '{ARRAY_MARKER}'\n" if parent else ""
         if not candidates and not directory:
+            if parent:
+                result = await self.bridge.run(self.cluster, prefix)
+                progress.update(parse_array(result.stdout.partition(ARRAY_MARKER+"\n")[0], identifier))
             return {**progress, "log_status": "未发现日志位置，可在 job_logs 指定路径"}
-        result = await self.bridge.run(self.cluster, log_read_script(identifier, directory, candidates,
-                                       window=None if log_path else window))
+        result = await self.bridge.run(self.cluster, prefix+log_read_script(identifier, directory, candidates,
+                                       window=None if log_path else window,
+                                       scheduler_id=None if log_path else scheduler,
+                                       recent=recent, started=started))
         if result.truncated:
             raise BridgeError("日志返回超过读取上限")
-        records = read_log_records(result.stdout)
+        output = result.stdout
+        if parent:
+            summary, _, output = output.partition(ARRAY_MARKER+"\n")
+            progress.update(parse_array(summary, identifier))
+        records = read_log_records(output)
         if not records:
             return {**progress, "log_status": "等待当前作业创建日志"}
         parsed = [(path, modified, parse_sidecar(text, identifier) if path.endswith('monitor-progress.json')
@@ -295,47 +426,63 @@ fi
         if chosen is None and snapshot.jobs:
             chosen = max(snapshot.jobs, key=lambda job: (job.ended, job.submitted))
         if chosen:
-            try:
-                snapshot.progress = await self.fetch_progress(chosen.job_id, log_path if chosen.job_id == log_job_id else None)
-            except (BridgeError, OSError) as exc:
-                snapshot.progress = {"job_id": chosen.job_id, "log_status": "日志暂不可读，将自动重试"}
-                snapshot.warnings.append(f"计算日志暂不可读：{safe_text(str(exc), 100)}")
+            # Every running job is read on each refresh, so switching focus or
+            # reopening the window shows a stage and estimate straight from the cache.
+            others = sorted((job for job in snapshot.jobs if job.in_queue and job.state in RUNNING
+                             and job.job_id != chosen.job_id), key=job_order, reverse=True)
+            targets = [chosen, *others[:MAX_PROGRESS_JOBS-1]]
+            limit = asyncio.Semaphore(PROGRESS_CONCURRENCY)
+
+            async def read(job):
+                async with limit:
+                    try:
+                        return await self.fetch_progress(job.job_id, log_path if job.job_id == log_job_id else None)
+                    except Exception as exc:  # One unreadable job must not hide the others.
+                        if job is chosen:
+                            snapshot.warnings.append(f"计算日志暂不可读：{safe_text(str(exc), 100)}")
+                        return {"job_id": job.job_id, "log_status": "日志暂不可读，将自动重试"}
+
+            results = await asyncio.gather(*(read(job) for job in targets))
             snapshot.received_at = time.time()
             snapshot.received_monotonic = time.monotonic()
-            old_job = next((job for job in self.previous.jobs if job.job_id == chosen.job_id), None) if self.previous else None
-            old_progress = self.previous.progress if old_job and old_job.in_queue and old_job.state in RUNNING else None
-            snapshot.progress = estimate_progress(snapshot.progress, now=snapshot.received_at,
-                previous=old_progress, previous_at=self.previous.received_at if self.previous else None,
-                active=chosen.in_queue and chosen.state in RUNNING, elapsed_s=chosen.elapsed_s,
-                previous_elapsed_s=old_job.elapsed_s if old_job else None)
+            previous = self.previous
+            old_jobs = {job.job_id: job for job in previous.jobs} if previous else {}
+            for job, values in zip(targets, results):
+                old_job = old_jobs.get(job.job_id)
+                old_progress = None
+                if old_job and old_job.in_queue and old_job.state in RUNNING:
+                    old_progress = previous.job_progress.get(job.job_id) or (
+                        previous.progress if previous.progress.get("job_id") == job.job_id else None)
+                snapshot.job_progress[job.job_id] = estimate_progress(values, now=snapshot.received_at,
+                    previous=old_progress, previous_at=previous.received_at if previous else None,
+                    active=job.in_queue and job.state in RUNNING, elapsed_s=job.elapsed_s,
+                    previous_elapsed_s=old_job.elapsed_s if old_job else None)
+            # Keep the last reading of jobs that just left the run state, without an estimate.
+            if previous:
+                listed = {job.job_id: job for job in snapshot.jobs}
+                for identifier, values in previous.job_progress.items():
+                    job = listed.get(identifier)
+                    if job and identifier not in snapshot.job_progress and not (job.in_queue and job.state in RUNNING):
+                        snapshot.job_progress[identifier] = estimate_progress(values, now=snapshot.received_at, active=False)
+            snapshot.progress = snapshot.job_progress[chosen.job_id]
         self.previous = snapshot
         return snapshot
 
 
-def project_totals(ledger_path: Path | None, snapshot: Snapshot, advance: float = 0) -> tuple[float, float] | None:
-    if ledger_path is None:
-        return None
-    try:
-        ledger = json.loads(ledger_path.read_text("utf8"))
-        live = {job.job_id: job for job in snapshot.jobs}
-        elapsed = cores = 0.0
-        seen = set()
-        for job in ledger["jobs"]:
-            identifier = job.get("id")
-            if identifier in seen and identifier is not None:
-                continue
-            seen.add(identifier)
-            seconds = job.get("actual_elapsed_s")
-            if seconds is None:
-                current = live.get(identifier)
-                seconds = current.elapsed_s if current and current.elapsed_s is not None else job.get("observed_elapsed_s", 0)
-                if current and current.in_queue and current.state in RUNNING:
-                    seconds += advance
-            elapsed += max(0, seconds)
-            cores += max(0, seconds)*job.get("mpi_tasks", 0)/3600
-        return elapsed, cores
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
+def job_totals(snapshot: Snapshot, advance: float = 0) -> tuple[float, float]:
+    """Run time and core hours of the listed jobs (queued, running, ended today).
+
+    Each job counts once: its run time times its allocated CPUs. Running jobs
+    advance with the interpolated clock between refreshes.
+    """
+    elapsed = cores = 0.0
+    for job in snapshot.jobs:
+        seconds = job.elapsed_s or 0
+        if job.in_queue and job.state in RUNNING:
+            seconds += advance
+        elapsed += max(0, seconds)
+        cores += max(0, seconds)*max(0, job.cpus)/3600
+    return elapsed, cores
 
 
 def pending_seconds(job: Job, snapshot: Snapshot, advance: float = 0) -> float | None:

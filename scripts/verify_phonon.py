@@ -53,7 +53,7 @@ def main():
                     assert app.progress_value.cget('text') == '60.0%'
                 if name == 'bte':
                     assert '相对变化' in app.progress_note.cget('text')
-                    assert '暂无法估算' in app.eta_value.cget('text')
+                    assert '收敛外推约' in app.eta_value.cget('text')
                 left, top = root.winfo_rootx(), root.winfo_rooty()
                 ImageGrab.grab(bbox=(left, top, left+root.winfo_width(), top+root.winfo_height())).save(output/f'phonon-{name}-replay.png')
                 reports.append({'case': name, 'title': app.progress_caption.cget('text'), 'value': app.progress_value.cget('text'), 'detail': app.progress_note.cget('text'), 'eta': app.eta_value.cget('text')})

@@ -27,10 +27,17 @@ def parse_calculation(text: str, path: str = "") -> dict:
             return {"program": "运行器", "phase": "error", "phase_label": "计算运行异常",
                     "native_error": True, "error_message": failure[0].strip()[:110]}
         return {}
-    force = bool(re.search(r"force|displ|thirdorder", path, re.I))
+    # disp0006.out / disp-003.out style names are finite-displacement force runs.
+    force = bool(re.search(r"force|displ|disp[-_]?\d|thirdorder", path, re.I))
     result = {"program": program, "phase": "initializing", "phase_label": program+" · 初始化"}
     temperature = None
+    threshold = None
     cycle = 0
+    sheng_iterations = []  # [iteration, timer seconds, relative change] for this temperature
+    control = {}
+    if is_sheng and "__SCNET_CONTROL__" in text:
+        tail = text.rpartition("__SCNET_CONTROL__")[2].splitlines()[0]
+        control = {key.lower(): number(value) for key, value in re.findall(r"\b(eps|maxiter)\s*=\s*("+NUMBER+")", tail, re.I)}
 
     def phase(name, label, **values):
         nonlocal result
@@ -46,6 +53,7 @@ def parse_calculation(text: str, path: str = "") -> dict:
             if match:
                 temperature = number(match[1])
                 cycle += 1
+                sheng_iterations = []
                 phase("bte_temperature", "声子 BTE · 温度计算")
             if "about to obtain the spectrum" in line:
                 phase("spectrum", "声子谱 · 计算中")
@@ -60,12 +68,21 @@ def parse_calculation(text: str, path: str = "") -> dict:
                 phase("matrix_complete", "三声子散射 · 矩阵元已完成")
             if "start calculating kappa" in line:
                 phase("bte_rta", "声子 BTE · RTA 热导")
-            match = re.search(r"Iteration\s*:\s*(\d+)", line)
+            match = re.search(r"Iteration\s*:\s*(\d+)(?:\s+Timer\s*:\s*("+NUMBER+r"))?", line)
             if match:
                 phase("bte_iteration", "声子 BTE · 迭代求解", iteration=int(match[1]))
+                sheng_iterations.append([int(match[1]), number(match[2]) if match[2] else None, None])
+                # Convergence history for the remaining-time extrapolation (bounded).
+                result["bte_history"] = sheng_iterations[-6:]
+                if control.get("eps") and control["eps"] > 0:
+                    result["bte_eps"] = control["eps"]
+                if control.get("maxiter"):
+                    result["bte_maxiter"] = int(control["maxiter"])
             match = re.search(r"Relative change\s*=\s*("+NUMBER+r")", line, re.I)
             if match:
                 result["relative_change"] = number(match[1])
+                if sheng_iterations and sheng_iterations[-1][2] is None:
+                    sheng_iterations[-1][2] = result["relative_change"]
             if "converged kappa tensor" in line:
                 result["solver_converged"] = True
             if "normal exit after" in line or "onlyharmonic=.true., stopping here" in line:
@@ -90,12 +107,24 @@ def parse_calculation(text: str, path: str = "") -> dict:
         elif is_pw:
             match = re.search(r"iteration #\s*(\d+)", line, re.I)
             if match:
-                phase("force_scf" if force else "scf", "位移受力 · SCF" if force else "QE · SCF", scf_iteration=int(match[1]))
+                # Accuracy is printed at the end of a step; keep the last one while the next runs.
+                previous = {"scf_accuracy_ry": result["scf_accuracy_ry"]} if "scf_accuracy_ry" in result else {}
+                phase("force_scf" if force else "scf", "位移受力 · SCF" if force else "QE · SCF",
+                      scf_iteration=int(match[1]), **previous)
             match = re.search(r"estimated scf accuracy\s*[<=>]+\s*("+NUMBER+r")", line, re.I)
             if match:
                 result["scf_accuracy_ry"] = number(match[1])
-            if "convergence has been achieved" in line:
-                result["scf_converged"] = True
+            match = re.search(r"convergence threshold\s*=\s*("+NUMBER+r")", line, re.I)
+            if match:
+                threshold = number(match[1])
+            match = re.search(r"convergence has been achieved(?:\s+in\s+(\d+)\s+iterations)?", line)
+            if match:
+                # The bounded tail may start after the last "iteration #" line.
+                result.update(phase="force_scf" if force else "scf",
+                              phase_label="位移受力 · SCF 已收敛" if force else "QE · SCF 已收敛",
+                              scf_converged=True)
+                if match[1]:
+                    result["scf_iteration"] = int(match[1])
             if "Forces acting on atoms" in line:
                 converged = result.get("scf_converged", False)
                 phase("forces", "位移受力 · 计算原子力", scf_converged=converged)
@@ -115,6 +144,8 @@ def parse_calculation(text: str, path: str = "") -> dict:
             result.update(native_error=True, error_message=line.strip()[:110])
         if re.search(r"convergence NOT achieved|did not converge|maximum.*iterations.*reached", line, re.I):
             result["iteration_not_converged"] = True
+    if is_pw and threshold is not None and result.get("phase") in {"scf", "force_scf"}:
+        result["scf_threshold_ry"] = threshold
     # A later timing/footer line must not erase a reported numerical failure.
     failure = re.search(r"^.*(?:Error in routine|Traceback \(most recent call last\)|MPI_ABORT|SIGSEGV|out.of.memory).*$", text, re.M | re.I)
     if failure:
@@ -168,12 +199,20 @@ def calculation_labels(progress: dict) -> tuple[str, str, str, float]:
             details.append(f"相对变化 {progress['relative_change']:.2e}")
     elif progress.get("scf_iteration"):
         value = f"SCF 第 {progress['scf_iteration']} 步"
+    elif progress.get("coarse_q_done"):
+        value = f"已完成 {progress['coarse_q_done']} 个 q 点"
+        details.append("粗网格总数未知（未找到同名 .in 的 nq1–nq3）")
+    if progress.get("irreducible_q"):
+        details.append(f"不可约 q #{progress['irreducible_q']}")
     if progress.get("representation"):
         details.append(f"不可约表示 #{progress['representation']}")
     if progress.get("q_coordinates"):
         details.append("q = "+progress["q_coordinates"])
     if progress.get("scf_accuracy_ry") is not None:
-        details.append(f"精度 {progress['scf_accuracy_ry']:.2e} Ry")
+        target = progress.get("scf_threshold_ry")
+        details.append(f"精度 {progress['scf_accuracy_ry']:.2e}"+(f" / 阈值 {target:.0e}" if target else "")+" Ry")
+    if progress.get("scf_converged") and progress.get("phase") in {"scf", "force_scf"}:
+        details.append("SCF 已收敛，等待受力/输出")
     if progress.get("native_footer"):
         details.append("数值结束；物理收敛仍需核验")
     elif not details:
@@ -183,9 +222,28 @@ def calculation_labels(progress: dict) -> tuple[str, str, str, float]:
     return title, value, " · ".join(details), fraction
 
 
+def array_labels(progress: dict) -> tuple[str, float] | None:
+    """Whole-array completion for a Slurm array task, or None."""
+    total = progress.get("array_total")
+    if type(total) is not int or total <= 0:
+        return None
+    done = progress.get("array_done", 0)
+    parts = [f"作业数组 #{progress.get('array_job_id', '')} 已完成 {done}/{total}"]
+    if progress.get("array_running"):
+        parts.append(f"运行 {progress['array_running']}")
+    if progress.get("array_pending"):
+        parts.append(f"排队 {progress['array_pending']}")
+    if progress.get("array_failed"):
+        parts.append(f"异常 {progress['array_failed']}")
+    return " · ".join(parts), done/total
+
+
 def evidence_rank(progress: dict) -> int:
     if progress.get("native_error"):
         return 3
     if progress.get("program") and progress.get("phase") == "initializing":
+        return 1
+    # An earlier step that ended normally yields to the step now running (newest file wins).
+    if progress.get("native_footer") and not progress.get("iteration_not_converged"):
         return 1
     return 2 if progress else 0

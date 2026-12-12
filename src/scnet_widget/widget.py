@@ -18,9 +18,9 @@ from tkinter import messagebox, ttk
 from .config import BridgeError, Settings
 from .topmost import TopmostController
 from .eta import eta_labels
-from .calculation import calculation_labels
-from .monitor import (Job, PENDING, RUNNING, TERMINAL, SlurmMonitor, Snapshot,
-                      duration_label, pending_seconds, project_totals)
+from .calculation import array_labels, calculation_labels
+from .monitor import (Job, PENDING, RUNNING, TERMINAL, SlurmMonitor, Snapshot, job_order,
+                      duration_label, pending_seconds, job_totals)
 
 BG = "#101722"
 CARD = "#182231"
@@ -56,14 +56,12 @@ class Options:
     opacity: float = 0.97
     watched_jobs: list[str] = field(default_factory=list)
     job_logs: dict[str, str] = field(default_factory=dict)
-    ledger: Path | None = None
 
     @classmethod
     def load(cls, path: Path | None, config: Path | None = None, cluster: str | None = None):
         data = json.loads(path.read_text("utf8")) if path else {}
         base = path.resolve().parent if path else Path.cwd()
         server_config = config or base / data.get("server_config", "config.toml")
-        ledger = base / data["project_ledger"] if data.get("project_ledger") else None
         interval = int(data.get("refresh_seconds", 60))
         if not 30 <= interval <= 3600:
             raise BridgeError("刷新间隔应在 30 到 3600 秒之间")
@@ -71,7 +69,7 @@ class Options:
                    bool(data.get("always_on_top", True)),
                    max(0.8, min(1.0, float(data.get("opacity", .97)))),
                    [str(value) for value in data.get("watched_jobs", [])],
-                   dict(data.get("job_logs", {})), ledger.resolve() if ledger else None)
+                   dict(data.get("job_logs", {})))
 
 
 def memory_label(value: str) -> str:
@@ -79,8 +77,37 @@ def memory_label(value: str) -> str:
     if not match:
         return value or "—"
     number, unit = float(match[1]), match[2].upper()
+    if number == 0:
+        # Slurm reports --mem=0 (all memory of each allocated node) as 0.
+        return "整节点内存"
     gib = number * {"": 1/1024, "K": 1/1024**2, "M": 1/1024, "G": 1, "T": 1024, "P": 1024**2}[unit]
     return f"{gib:g} GiB" if gib >= 1 else f"{gib*1024:g} MiB"
+
+
+def job_progress(snapshot: Snapshot, identifier: str) -> dict:
+    """The last reading for one job; older caches only hold the focused job."""
+    if identifier in snapshot.job_progress:
+        return snapshot.job_progress[identifier]
+    return snapshot.progress if snapshot.progress.get("job_id") == identifier else {}
+
+
+def short_progress(progress: dict) -> str:
+    """A few characters for the job list."""
+    if progress.get("native_error"):
+        return "日志报错"
+    if progress.get("work_total"):
+        return f"{progress['work_current']/progress['work_total']:.0%}"
+    if progress.get("q_total"):
+        return f"q {progress['q_current']/progress['q_total']:.0%}"
+    if progress.get("iteration"):
+        return f"迭代 {progress['iteration']}"
+    if progress.get("scf_iteration"):
+        return f"SCF {progress['scf_iteration']} 步"
+    if progress.get("coarse_q_done"):
+        return f"q {progress['coarse_q_done']}"
+    if progress.get("phase_label"):
+        return progress["phase_label"].split(" · ")[-1][:7]
+    return "读取中" if not progress else "—"
 
 
 def save_json(path: Path, value: dict):
@@ -144,6 +171,8 @@ class Widget:
         try:
             self.snapshot = Snapshot.from_dict(json.loads(self.cache.read_text("utf8")))
             self.monitor.previous = self.snapshot
+            if self.focus is None and self.snapshot.progress.get("job_id"):
+                self.focus = self.snapshot.progress["job_id"]
         except (OSError, ValueError, KeyError, TypeError):
             pass
         self.paint()
@@ -256,9 +285,9 @@ class Widget:
                         bordercolor=BG, arrowcolor=MUTED, lightcolor=LINE, darkcolor=LINE)
         table_frame = tk.Frame(self.body, bg=BG)
         table_frame.pack(fill="both", padx=15, pady=(6, 10))
-        self.tree = ttk.Treeview(table_frame, columns=("job", "state", "elapsed"), show="headings",
+        self.tree = ttk.Treeview(table_frame, columns=("job", "state", "elapsed", "progress"), show="headings",
                                  height=4, selectmode="browse", style="HPC.Treeview")
-        for name, caption, width in (("job", "作业号", 110), ("state", "状态", 102), ("elapsed", "已用时间", 115)):
+        for name, caption, width in (("job", "作业号", 104), ("state", "状态", 58), ("elapsed", "已用时间", 74), ("progress", "进度", 91)):
             self.tree.heading(name, text=caption, anchor="w")
             self.tree.column(name, width=width, anchor="w", stretch=True)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -268,7 +297,7 @@ class Widget:
         self.tree.bind("<<TreeviewSelect>>", self.select_job)
         totals = tk.Frame(self.body, bg=CARD)
         totals.pack(fill="x", padx=15, pady=(0, 12))
-        self.label(totals, "本轮累计 · 含失败与续算", color=MUTED, size=8, anchor="w").pack(fill="x", padx=12, pady=(10, 6))
+        self.label(totals, "列表作业累计 · 排队、运行中及今日结束", color=MUTED, size=8, anchor="w").pack(fill="x", padx=12, pady=(10, 6))
         values = tk.Frame(totals, bg=CARD)
         values.pack(fill="x", padx=12, pady=(0, 10))
         self.total_time = self.label(values, "—", size=12, bold=True)
@@ -385,7 +414,10 @@ class Widget:
             chosen = next((job for job in jobs if job.in_queue and job.state in RUNNING), chosen)
             self.focus = chosen.job_id
         if not chosen:
-            chosen = next((job for job in jobs if job.in_queue), None)
+            readings = self.snapshot.job_progress
+            chosen = (next((job for job in jobs if job.in_queue and job.state in RUNNING and job.job_id in readings), None)
+                      or next((job for job in jobs if job.in_queue and job.state in RUNNING), None)
+                      or next((job for job in jobs if job.in_queue), None))
             chosen = chosen or (sorted(jobs, key=lambda job: job.ended, reverse=True)[0] if jobs else None)
             self.focus = chosen.job_id if chosen else None
         return chosen
@@ -427,8 +459,9 @@ class Widget:
             self.compact_timer.configure(text=duration_label(seconds), fg=TEXT if recent else MUTED)
             self.timer_caption.configure(text=caption+(" · 待同步" if not recent else ""))
             self.resources.configure(text=f"{job.cpus} 核  ·  申请 {memory_label(job.memory)}"+(f"  ·  {job.location}" if job.location and job.state in RUNNING else ""))
-            progress = snap.progress if snap.progress.get("job_id") == job.job_id else {}
-            eta_value, eta_note = eta_labels(progress, recent=recent, running=job.in_queue and job.state in RUNNING)
+            progress = job_progress(snap, job.job_id)
+            eta_value, eta_note = eta_labels(progress, recent=recent, running=job.in_queue and job.state in RUNNING,
+                                             age_s=max(0, time.time()-snap.received_at) if snap.received_at else None)
             self.eta_value.configure(text=eta_value)
             self.eta_note.configure(text=eta_note)
             self.compact_eta.configure(text=eta_value, fg=BLUE if recent else MUTED)
@@ -465,6 +498,15 @@ class Widget:
                 self.progress_note.configure(text=(note+"\n" if note else "")+
                     ("计算结果仍需独立核验" if job.state == "COMPLETED" else f"退出码：{job.exit_code or '待确认'}"))
                 fraction = 1 if job.state == "COMPLETED" else 0
+            array = array_labels(progress)
+            if array:
+                # Array tasks: per-task logs rarely know their total; the array does.
+                note = self.progress_note.cget("text")
+                self.progress_note.configure(text=(note+"\n" if note else "")+array[0])
+                if not self.progress_value.cget("text") and job.state not in TERMINAL:
+                    self.progress_value.configure(text=f"数组 {array[1]:.0%}")
+                if job.state not in TERMINAL and not (progress.get("work_total") or progress.get("q_total")):
+                    fraction = array[1]
             self.compact_phase.configure(text=self.progress_caption.cget("text")+
                 (" · "+self.progress_value.cget("text") if self.progress_value.cget("text") else ""))
             self.progress.delete("all")
@@ -486,8 +528,12 @@ class Widget:
             self.compact_eta.configure(text="预计剩余：—")
             self.compact_phase.configure(text="")
             self.progress.delete("all")
-        visible = sorted(snap.jobs, key=lambda item: (not item.in_queue, item.state == "UNKNOWN", -int(re.sub(r"\D", "", item.job_id) or 0)))
-        rows = tuple((job.job_id, job.state_label, duration_label(job.elapsed_s)) for job in visible)
+        # Running jobs (with their progress) first; array tasks by task number, not by stripped digits.
+        visible = sorted(snap.jobs, key=lambda item: (not item.in_queue, item.state not in RUNNING,
+                                                      item.state == "UNKNOWN", tuple(-part for part in job_order(item))))
+        rows = tuple((job.job_id, job.state_label, duration_label(job.elapsed_s),
+                      short_progress(job_progress(snap, job.job_id)) if job.in_queue and job.state in RUNNING else "")
+                     for job in visible)
         if rows != self._rows:
             self._rows = rows
             self.tree.delete(*self.tree.get_children())
@@ -496,9 +542,9 @@ class Widget:
             if self.focus in self.tree.get_children():
                 self.tree.selection_set(self.focus)
         self.active_count.configure(text=f"{counts['active']} 个活跃作业")
-        totals = project_totals(self.options.ledger, snap, advance)
-        self.total_time.configure(text=duration_label(totals[0], short=True) if totals else "未关联项目账本")
-        self.core_hours.configure(text=f"{totals[1]:,.1f} 核时" if totals else "")
+        elapsed, core_hours = job_totals(snap, advance)
+        self.total_time.configure(text=duration_label(elapsed, short=True) if snap.jobs else "—")
+        self.core_hours.configure(text=f"{core_hours:,.1f} 核时" if snap.jobs else "— 核时")
         stamp = datetime.fromtimestamp(snap.received_at).strftime("%H:%M:%S")
         footer = f"{stamp} 已同步  ·  每 {self.options.refresh_seconds} 秒刷新" if recent else f"{stamp} 上次记录  ·  计时已冻结"
         if snap.warnings and recent:
